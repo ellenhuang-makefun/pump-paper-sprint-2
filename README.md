@@ -7,7 +7,8 @@
 Competition: https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-free-entry-e919cc81
 
 Deterministic paper-trading bot for make.fun's pumpfun-replay template.
-Paper money only (10 SOL), no real funds, no network. It buys only mature
-curves with very strong accelerating net inflow from several buyers, in
-small size, exits on stop/trailing/time, and uses tiny probe round trips
-to keep the distinct-coin guardrail pace.
+Paper money only (10 SOL), no real funds, no network. Guardrail-first
+micro-carry: small tickets on late, still-liquid curves with calm recent
+flow, held briefly with a tight stop and take-profit trail, plus
+minimum-size fallback round trips paced to meet the distinct-coin
+guardrail.

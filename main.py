@@ -1,10 +1,11 @@
-"""Paper bot: hello batch orders slot momentum with small probes.
+"""Paper bot: hello batch orders slot guardrail-first micro-carry.
 
-Deterministic replay bot. It reads each batch, tracks recent trades per
-curve, buys only mature curves with accelerating net inflow from several
-buyers, pyramids a little into strength, and exits on stop, trail, fade
-or time. Tiny probe round trips keep the distinct-coin guardrail pace.
-Paper money only; no network, no clock, no randomness.
+Different from a momentum chaser: the only trades are small carry
+tickets on late, still-liquid curves whose recent flow is calm, plus
+minimum-size fallback round trips paced so the distinct-coin
+guardrail is met. Each ticket is held briefly with a tight stop and
+a small take-profit trail. Paper money only; deterministic; no
+network, no clock, no randomness.
 """
 
 import os
@@ -15,24 +16,21 @@ import makefun_bot
 
 SOL = 1_000_000_000
 WINDOW = 40
-MIN_AGE = 800
-MIN_RQ = 3.0
-MAX_RQ = 50.0
-MIN_NET = 10.0  # only very strong inflow; chasing weak momentum lost in sim
-INITIAL = 0.05
-ADD = 0.0
-STAKE = 0.05
-MIN_BUY = 0.01
-STOP = 0.10
-TRAIL = 0.15
-TRAIL_ARM = 0.03
-MAX_HOLD = 400
-COOLDOWN = 200
-MAX_ENTRIES = 1
-MAX_MAIN = 2
-PROBE = 0.012
-TARGET_COINS = 30
-PACE_SLOTS = 40000
+MIN_AGE = 400
+MIN_RQ = 35.0
+MAX_RQ = 82.0
+MIN_NET = -0.5
+MAX_NET = 6.0
+TICKET = 0.02
+MAX_CARRY = 3
+MAX_COINS = 26
+TARGET_COINS = 24
+PACE_SLOTS = 45000
+PROBE = 0.01
+STOP = 0.06
+TRAIL = 0.05
+TRAIL_ARM = 0.04
+MAX_HOLD = 30
 FEE = 0.0125
 
 tapes = {}
@@ -45,72 +43,57 @@ first_slot = None
 def tape_of(mint):
     t = tapes.get(mint)
     if t is None:
-        t = {"created": None, "trades": [], "entries": 0, "last_exit": -10**12}
+        t = {"created": None, "trades": []}
         tapes[mint] = t
     return t
 
 
-def flow(t, now, width):
-    net = 0.0
-    for slot, buy, sol, user, price in reversed(t["trades"]):
-        if slot <= now - width:
-            break
-        net += sol if buy else -sol
-    return net
+def window_stats(t, now):
+    buy = sell = 0.0
+    buyers = set()
+    start = high = last = 0.0
+    n = 0
+    for slot, is_buy, sol, user, price in t["trades"]:
+        if slot <= now - WINDOW:
+            continue
+        if n == 0:
+            start = price
+        n += 1
+        if is_buy:
+            buy += sol
+            buyers.add(user)
+        else:
+            sell += sol
+        high = max(high, price)
+        last = price
+    if n < 4 or start <= 0:
+        return None
+    return {"net": buy - sell, "buyers": len(buyers),
+            "up": last / start - 1.0, "from_high": last / high - 1.0}
 
 
-def signal(t, now, rq):
+def carry_signal(t, now, rq):
     if rq < MIN_RQ or rq > MAX_RQ:
         return False
     if t["created"] is None or now - t["created"] < MIN_AGE:
         return False
-    buy_sol = sell_sol = net_old = net_new = 0.0
-    buys = 0
-    buyers = set()
-    start = -1.0
-    high = 0.0
-    last = 0.0
-    for slot, buy, sol, user, price in t["trades"]:
-        if slot <= now - WINDOW:
-            start = price
-            continue
-        if start < 0:
-            start = price
-        signed = sol if buy else -sol
-        if slot <= now - WINDOW // 2:
-            net_old += signed
-        else:
-            net_new += signed
-        if buy:
-            buy_sol += sol
-            buys += 1
-            buyers.add(user)
-        else:
-            sell_sol += sol
-        high = max(high, price)
-        last = price
-    if buys < 4 or len(buyers) < 5:
+    s = window_stats(t, now)
+    if s is None:
         return False
-    if buy_sol - sell_sol < MIN_NET or start <= 0:
+    if not (MIN_NET <= s["net"] <= MAX_NET):
         return False
-    up = last / start - 1.0
-    if up < 0.05 or up > 1.2:
+    if s["buyers"] < 3:
         return False
-    if last < high * 0.94:
-        return False
-    return net_new > 0 and net_new >= net_old
+    # Calm tape: not already vertical, not in free fall.
+    return -0.15 <= s["up"] <= 0.20 and s["from_high"] >= -0.12
 
 
-def on_batch(state, batch):
-    global first_slot
-    now = batch["slot"]
-    if first_slot is None:
-        first_slot = now
+def ingest(batch):
+    traded = []
+    seen = set()
     for f in batch["fills"]:
         if f["status"] == "filled" and not f["client_id"].startswith("_"):
             my_coins.add(f["mint"])
-    traded = []
-    seen = set()
     for e in batch["events"]:
         mint = e["mint"]
         if e["event"] == "CreateEvent":
@@ -118,10 +101,12 @@ def on_batch(state, batch):
         elif e["event"] == "TradeEvent":
             t = tape_of(mint)
             price = int(e["virtual_quote_reserves"]) / int(e["virtual_token_reserves"])
-            t["trades"].append((e["slot"], bool(e["is_buy"]), int(e["sol_amount"]) / SOL, e["user"], price))
+            t["trades"].append((e["slot"], bool(e["is_buy"]),
+                                int(e["sol_amount"]) / SOL, e["user"], price))
             if mint not in seen:
                 seen.add(mint)
                 traded.append(mint)
+    now = batch["slot"]
     for mint in traded:
         t = tapes[mint]
         cut = 0
@@ -129,44 +114,52 @@ def on_batch(state, batch):
             cut += 1
         if cut:
             del t["trades"][:cut]
+    return traded
+
+
+def position_value(state, batch, mint, pos, tx):
+    curve = state.curves.get(mint)
+    if curve is None or curve.complete:
+        return None
+    marks = {m["mint"]: m for m in batch["marks"]}
+    mk = marks.get(mint)
+    vq = int(mk["virtual_quote_reserves"]) if mk else curve.virtual_quote_reserves
+    vt = int(mk["virtual_token_reserves"]) if mk else curve.virtual_token_reserves
+    tokens = pos.token_amount
+    return tokens * vq / (vt + tokens) / SOL * (1 - FEE) - tx
+
+
+def on_batch(state, batch):
+    global first_slot
+    now = batch["slot"]
+    if first_slot is None:
+        first_slot = now
+    traded = ingest(batch)
     pending = {}
     for p in state.pending.values():
         pending.setdefault(p.order["mint"], []).append(p.order["side"])
     orders = []
     cap_orders = state.hello["caps"]["max_orders_per_batch"]
     tx = state.tx_fee_lamports() / SOL
-    marks = {m["mint"]: m for m in batch["marks"]}
 
-    # Exits first.
+    # Carry exits: stop, small trail, or time.
     for mint in list(held):
         h = held[mint]
         pos = state.positions.get(mint)
         if pos is None:
             if mint not in pending:
                 del held[mint]
-                if h["filled"]:
-                    tape_of(mint)["last_exit"] = now
-                else:
-                    tape_of(mint)["entries"] -= 1
             continue
         h["filled"] = True
-        curve = state.curves.get(mint)
-        if curve is None or curve.complete:
+        value = position_value(state, batch, mint, pos, tx)
+        if value is None:
             continue
-        mk = marks.get(mint)
-        vq = int(mk["virtual_quote_reserves"]) if mk else curve.virtual_quote_reserves
-        vt = int(mk["virtual_token_reserves"]) if mk else curve.virtual_token_reserves
-        tokens = pos.token_amount
-        value = tokens * vq / (vt + tokens) / SOL * (1 - FEE) - tx
         cost = pos.cost_lamports / SOL
         h["peak"] = max(h["peak"], value)
-        h["value"] = value
         exit_now = h["exiting"]
         if value < cost * (1 - STOP):
             exit_now = True
         if h["peak"] >= cost * (1 + TRAIL_ARM) and value < h["peak"] * (1 - TRAIL):
-            exit_now = True
-        if flow(tape_of(mint), now, 15) < -3.0:
             exit_now = True
         if now - h["opened"] > MAX_HOLD:
             exit_now = True
@@ -175,9 +168,10 @@ def on_batch(state, batch):
         if len(orders) >= cap_orders:
             break
         h["exiting"] = True
-        orders.append({"side": "sell", "mint": mint, "token_amount": tokens, "max_slippage_bps": 10000})
+        orders.append({"side": "sell", "mint": mint,
+                       "token_amount": pos.token_amount, "max_slippage_bps": 10000})
 
-    # Probe sells as soon as the buy landed.
+    # Fallback probes sell as soon as the buy landed.
     for mint in list(probes):
         pos = state.positions.get(mint)
         if pos is None:
@@ -189,58 +183,41 @@ def on_batch(state, batch):
             continue
         if len(orders) >= cap_orders:
             break
-        orders.append({"side": "sell", "mint": mint, "token_amount": pos.token_amount, "max_slippage_bps": 10000})
+        orders.append({"side": "sell", "mint": mint,
+                       "token_amount": pos.token_amount, "max_slippage_bps": 10000})
 
-    # Entries and pyramid adds.
+
     free = state.free_cash_lamports() / SOL
     slots_left = state.hello["caps"]["max_open_positions"] - state.committed_position_count()
-    main_left = MAX_MAIN - len(held)
-    exposure = sum(h["invested"] for h in held.values())
-    for mint in traded:
-        if len(orders) >= cap_orders:
-            break
-        curve = state.curves.get(mint)
-        if curve is None or curve.complete or mint in pending or mint in probes:
-            continue
-        t = tapes[mint]
-        h = held.get(mint)
-        price = curve.virtual_quote_reserves / curve.virtual_token_reserves
-        rq = curve.real_quote_reserves / SOL
-        if h is None:
-            if slots_left <= 0 or main_left <= 0:
-                continue
-            if t["entries"] >= MAX_ENTRIES or now - t["last_exit"] < COOLDOWN:
-                continue
-            if not signal(t, now, rq):
-                continue
-            want = INITIAL
-        else:
-            if h["exiting"] or not h["filled"] or h["invested"] >= STAKE - MIN_BUY:
-                continue
-            if price < h["last_price"] or rq > MAX_RQ:
-                continue
-            if flow(t, now, WINDOW) < 0:
-                continue
-            want = min(ADD, STAKE - h["invested"])
-        amount = min(state.max_buy_lamports(mint) / SOL, want, 3.0 - exposure, free - tx)
-        if amount < MIN_BUY:
-            continue
-        orders.append({"side": "buy", "mint": mint, "quote_lamports": int(amount * SOL), "max_slippage_bps": 1500})
-        free -= amount + tx
-        exposure += amount
-        if h is None:
-            held[mint] = {"opened": now, "peak": 0.0, "invested": amount, "exiting": False,
-                          "filled": False, "last_price": price, "value": 0.0}
-            t["entries"] += 1
-            slots_left -= 1
-            main_left -= 1
-        else:
-            h["invested"] += amount
-            h["last_price"] = price
+    distinct = len(my_coins | set(held) | probes)
 
-    # Guardrail probe pace for distinct coins.
+    # Carry entries on calm late curves.
+    for mint in traded:
+        if len(orders) >= cap_orders or len(held) >= MAX_CARRY:
+            break
+        if distinct >= MAX_COINS or slots_left <= 0:
+            break
+        if mint in held or mint in pending or mint in probes or mint in my_coins:
+            continue
+        curve = state.curves.get(mint)
+        if curve is None or curve.complete:
+            continue
+        rq = curve.real_quote_reserves / SOL
+        if not carry_signal(tapes[mint], now, rq):
+            continue
+        amount = min(state.max_buy_lamports(mint) / SOL, TICKET, free - tx)
+        if amount < PROBE:
+            continue
+        orders.append({"side": "buy", "mint": mint,
+                       "quote_lamports": int(amount * SOL), "max_slippage_bps": 1500})
+        held[mint] = {"opened": now, "peak": 0.0, "exiting": False, "filled": False}
+        free -= amount + tx
+        slots_left -= 1
+        distinct += 1
+
+    # Guardrail pace: minimum-size fallback round trips if behind.
     pace = min(1.0, (now - first_slot) / PACE_SLOTS)
-    if len(my_coins) < TARGET_COINS * pace and not probes and slots_left > 0:
+    if distinct < TARGET_COINS * pace and not probes and slots_left > 0:
         for mint in traded:
             if len(orders) >= cap_orders or probes:
                 break
@@ -249,11 +226,12 @@ def on_batch(state, batch):
             curve = state.curves.get(mint)
             if curve is None or curve.complete:
                 continue
-            if curve.real_quote_reserves / SOL < 2.0 or free < PROBE + 2 * tx:
+            if curve.real_quote_reserves / SOL < 10.0 or free < PROBE + 2 * tx:
                 continue
             if state.max_buy_lamports(mint) / SOL < PROBE:
                 continue
-            orders.append({"side": "buy", "mint": mint, "quote_lamports": int(PROBE * SOL), "max_slippage_bps": 1500})
+            orders.append({"side": "buy", "mint": mint,
+                           "quote_lamports": int(PROBE * SOL), "max_slippage_bps": 1500})
             probes.add(mint)
             free -= PROBE + tx
     return orders
