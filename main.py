@@ -1,11 +1,12 @@
-"""Paper bot: hello batch orders slot dip-reversion sniper.
+"""Paper bot: shallow-dip swing on recovering coins.
 
-Different from both earlier versions: no momentum chasing and no
-calm carry. The only real tickets buy a sharp dip that has already
-started recovering, with fresh net buying and several distinct
-buyers, then exit on a take-profit, a stop, or time. Minimum-size
-fallback round trips are paced so the distinct-coin guardrail is
-met. Paper money only; deterministic; no network, no clock, no
+Redo 3 changes the trade shape: a shallower dip, a longer hold,
+and a larger ticket than the deep-dip sniper before it. Real
+tickets buy a dip that has already started recovering, with fresh
+net buying and several distinct buyers, then exit on a
+take-profit, a stop, a trail, or time. Minimum-size fallback
+round trips are paced so the distinct-coin guardrail is met.
+Paper money only; deterministic; no network, no clock, no
 randomness.
 """
 
@@ -21,9 +22,9 @@ MIN_AGE = 300
 MIN_RQ = 5.0
 MAX_RQ = 60.0
 MIN_NET = 0.0
-DIP = 0.25
+DIP = 0.20
 RECOVER = 1.04
-TICKET = 0.10
+TICKET = 0.20
 MAX_CARRY = 3
 MAX_COINS = 22
 TARGET_COINS = 20
@@ -33,7 +34,7 @@ STOP = 0.15
 TAKE = 0.40
 TRAIL = 0.12
 TRAIL_ARM = 0.20
-MAX_HOLD = 10
+MAX_HOLD = 20
 FEE = 0.0125
 
 tapes = {}
@@ -85,7 +86,7 @@ def dip_signal(t, now, rq):
         return False
     if s["net"] <= MIN_NET or s["buyers"] < 3:
         return False
-    # Sharp dip from the window high, already recovering off the low.
+    # Shallow dip from the window high, already recovering off the low.
     return s["from_high"] < -DIP and s["last"] > s["low"] * RECOVER
 
 
