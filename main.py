@@ -1,11 +1,12 @@
-"""Paper bot: hello batch orders slot guardrail-first micro-carry.
+"""Paper bot: hello batch orders slot dip-reversion sniper.
 
-Different from a momentum chaser: the only trades are small carry
-tickets on late, still-liquid curves whose recent flow is calm, plus
-minimum-size fallback round trips paced so the distinct-coin
-guardrail is met. Each ticket is held briefly with a tight stop and
-a small take-profit trail. Paper money only; deterministic; no
-network, no clock, no randomness.
+Different from both earlier versions: no momentum chasing and no
+calm carry. The only real tickets buy a sharp dip that has already
+started recovering, with fresh net buying and several distinct
+buyers, then exit on a take-profit, a stop, or time. Minimum-size
+fallback round trips are paced so the distinct-coin guardrail is
+met. Paper money only; deterministic; no network, no clock, no
+randomness.
 """
 
 import os
@@ -16,21 +17,23 @@ import makefun_bot
 
 SOL = 1_000_000_000
 WINDOW = 40
-MIN_AGE = 400
-MIN_RQ = 35.0
-MAX_RQ = 82.0
-MIN_NET = -0.5
-MAX_NET = 6.0
-TICKET = 0.02
+MIN_AGE = 300
+MIN_RQ = 5.0
+MAX_RQ = 60.0
+MIN_NET = 0.0
+DIP = 0.25
+RECOVER = 1.04
+TICKET = 0.10
 MAX_CARRY = 3
-MAX_COINS = 26
-TARGET_COINS = 24
+MAX_COINS = 22
+TARGET_COINS = 20
 PACE_SLOTS = 45000
 PROBE = 0.01
-STOP = 0.06
-TRAIL = 0.05
-TRAIL_ARM = 0.04
-MAX_HOLD = 30
+STOP = 0.15
+TAKE = 0.40
+TRAIL = 0.12
+TRAIL_ARM = 0.20
+MAX_HOLD = 10
 FEE = 0.0125
 
 tapes = {}
@@ -51,13 +54,12 @@ def tape_of(mint):
 def window_stats(t, now):
     buy = sell = 0.0
     buyers = set()
-    start = high = last = 0.0
+    high = last = 0.0
+    low = None
     n = 0
     for slot, is_buy, sol, user, price in t["trades"]:
         if slot <= now - WINDOW:
             continue
-        if n == 0:
-            start = price
         n += 1
         if is_buy:
             buy += sol
@@ -65,14 +67,15 @@ def window_stats(t, now):
         else:
             sell += sol
         high = max(high, price)
+        low = price if low is None else min(low, price)
         last = price
-    if n < 4 or start <= 0:
+    if n < 5 or high <= 0 or low is None:
         return None
-    return {"net": buy - sell, "buyers": len(buyers),
-            "up": last / start - 1.0, "from_high": last / high - 1.0}
+    return {"net": buy - sell, "buyers": len(buyers), "last": last,
+            "low": low, "from_high": last / high - 1.0}
 
 
-def carry_signal(t, now, rq):
+def dip_signal(t, now, rq):
     if rq < MIN_RQ or rq > MAX_RQ:
         return False
     if t["created"] is None or now - t["created"] < MIN_AGE:
@@ -80,12 +83,10 @@ def carry_signal(t, now, rq):
     s = window_stats(t, now)
     if s is None:
         return False
-    if not (MIN_NET <= s["net"] <= MAX_NET):
+    if s["net"] <= MIN_NET or s["buyers"] < 3:
         return False
-    if s["buyers"] < 3:
-        return False
-    # Calm tape: not already vertical, not in free fall.
-    return -0.15 <= s["up"] <= 0.20 and s["from_high"] >= -0.12
+    # Sharp dip from the window high, already recovering off the low.
+    return s["from_high"] < -DIP and s["last"] > s["low"] * RECOVER
 
 
 def ingest(batch):
@@ -142,7 +143,7 @@ def on_batch(state, batch):
     cap_orders = state.hello["caps"]["max_orders_per_batch"]
     tx = state.tx_fee_lamports() / SOL
 
-    # Carry exits: stop, small trail, or time.
+    # Dip exits: take-profit, stop, trail, or time.
     for mint in list(held):
         h = held[mint]
         pos = state.positions.get(mint)
@@ -158,6 +159,8 @@ def on_batch(state, batch):
         h["peak"] = max(h["peak"], value)
         exit_now = h["exiting"]
         if value < cost * (1 - STOP):
+            exit_now = True
+        if value >= cost * (1 + TAKE):
             exit_now = True
         if h["peak"] >= cost * (1 + TRAIL_ARM) and value < h["peak"] * (1 - TRAIL):
             exit_now = True
@@ -191,7 +194,7 @@ def on_batch(state, batch):
     slots_left = state.hello["caps"]["max_open_positions"] - state.committed_position_count()
     distinct = len(my_coins | set(held) | probes)
 
-    # Carry entries on calm late curves.
+    # Dip entries on recovering sharp dips.
     for mint in traded:
         if len(orders) >= cap_orders or len(held) >= MAX_CARRY:
             break
@@ -203,7 +206,7 @@ def on_batch(state, batch):
         if curve is None or curve.complete:
             continue
         rq = curve.real_quote_reserves / SOL
-        if not carry_signal(tapes[mint], now, rq):
+        if not dip_signal(tapes[mint], now, rq):
             continue
         amount = min(state.max_buy_lamports(mint) / SOL, TICKET, free - tx)
         if amount < PROBE:
