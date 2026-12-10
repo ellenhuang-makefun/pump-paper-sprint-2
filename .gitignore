@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+muse-usage.jsonl
+transcripts.tar.gz
+bundle.tar.gz
